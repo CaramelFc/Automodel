@@ -261,7 +261,7 @@ class DeepseekV4HashGate(nn.Module):
         # checkpoint adapter may load the on-disk I32 table into this buffer.
         self.register_buffer(
             "tid2eid",
-            torch.zeros(config.vocab_size, self.topk, dtype=torch.int64),
+            torch.argsort(torch.rand(config.vocab_size, self.topk), dim=-1).to(torch.int64),
             persistent=True,
         )
         # Kept for API compat with the generic Gate (e.g. optimizer sync paths
