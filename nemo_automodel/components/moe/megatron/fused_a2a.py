@@ -20,10 +20,19 @@
 import os
 
 try:
-    from deep_ep import Buffer
-    from deep_ep.utils import EventHandle, EventOverlap
+    from deep_ep import ElasticBuffer
 
-    HAVE_DEEP_EP = True
+    HAVE_DEEP_EP_V2 = True
+except ImportError:
+    HAVE_DEEP_EP_V2 = False
+
+HAVE_DEEP_EP = False
+try:
+    if not HAVE_DEEP_EP_V2:
+        from deep_ep import Buffer
+        from deep_ep.utils import EventHandle, EventOverlap
+
+        HAVE_DEEP_EP = True
 except ImportError:
     HAVE_DEEP_EP = False
 
@@ -47,6 +56,7 @@ import torch
 _buffer = None
 _nvshmem_available = None
 _uccl_buffer = None
+_deep_ep_v2_buffer = None
 
 
 def _is_nvshmem_available() -> bool:
@@ -84,6 +94,21 @@ def get_buffer(group: torch.distributed.ProcessGroup, hidden_bytes: int):
         Buffer: Communication buffer
     """
     global _buffer
+    global _deep_ep_v2_buffer
+    if HAVE_DEEP_EP_V2:
+        if _deep_ep_v2_buffer is None:
+            # how to get max tokens per rank, or change init function?
+            # FIXME
+            # 4096 is hard code now
+            _deep_ep_v2_buffer = ElasticBuffer(
+                group,
+                num_max_tokens_per_rank=4096,
+                hidden=hidden_bytes,
+                deterministic=True,
+                allow_hybrid_mode=False,
+                num_allocated_qps=0,
+            )
+        return _deep_ep_v2_buffer
     num_nvl_bytes, num_rdma_bytes = 0, 0
     nvshmem = _is_nvshmem_available()
     for config in (
@@ -213,6 +238,110 @@ class FusedDispatch(torch.autograd.Function):
         return grad_x, None, grad_token_probs, None, None, None, None
 
 
+# intra-node deepep for GB300, the model will not across the GB300-72NVL
+class FusedDispatchV2(torch.autograd.Function):
+    """Fused dispatch operation for MoE routing combining computation and communication."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x,
+        token_indices,
+        token_probs,
+        num_experts,
+        group,
+        async_finish=False,
+        allocate_on_comm_stream=False,
+    ):
+        """Forward pass of fused dispatch."""
+        # Calculate layout before actual dispatch
+        buffer = get_buffer(group, x.shape[1])
+
+        # Do MoE dispatch
+        # NOTES: the CPU will wait for GPU's signal to arrive,
+        # so this is not compatible with CUDA graph
+        (
+            recv_x,
+            recv_token_indices,
+            recv_token_probs,
+            handle,
+            _,
+        ) = buffer.dispatch(
+            x,
+            topk_idx=token_indices,
+            topk_weights=token_probs,  # DeepEP only supports float32 probs
+            num_experts=num_experts,
+            expert_alignment=1,
+            async_with_compute_stream=False,
+            allocate_on_comm_stream=allocate_on_comm_stream,
+            do_handle_copy=True,
+            do_cpu_sync=False,
+        )
+        # print(f"{num_experts=}, {handle.num_experts=}")
+
+        # Save for backward
+        ctx.group = group
+        ctx.handle = handle
+        ctx.allocate_on_comm_stream = allocate_on_comm_stream
+        tokens_per_expert = torch.tensor(handle.num_recv_tokens_per_expert_list)
+
+        return (recv_x, recv_token_indices, recv_token_probs, tokens_per_expert, handle)
+
+    @staticmethod
+    def backward(
+        ctx,
+        grad_output,
+        grad_token_indices,
+        grad_token_probs,
+        grad_tokens_per_expert,
+        grad_handle,
+    ):
+        """Backward pass of fused dispatch."""
+        buffer = get_buffer(ctx.group, grad_output.shape[1])
+        handle = ctx.handle
+        grad_x, grad_token_probs, event = buffer.combine(
+            grad_output.contiguous(),
+            handle,
+            topk_weights=grad_token_probs.float(),
+            allocate_on_comm_stream=ctx.allocate_on_comm_stream,
+        )
+        # Make sure current stream is synchronized
+        return grad_x, None, grad_token_probs, None, None, None, None
+
+
+class FusedCombineV2(torch.autograd.Function):
+    """Fused combine operation for MoE output combining computation and communication."""
+
+    @staticmethod
+    def forward(
+        ctx, x, group, handle, async_finish=False, allocate_on_comm_stream=False
+    ):
+        """Forward pass of fused combine."""
+        buffer = get_buffer(group, x.shape[1])
+        combined_x, _, after_event = buffer.combine(
+            x,
+            handle=handle,
+            allocate_on_comm_stream=allocate_on_comm_stream,
+        )
+        # Make sure current stream is synchronized
+        ctx.handle = handle
+        ctx.group = group
+        ctx.allocate_on_comm_stream = allocate_on_comm_stream
+        return combined_x, None
+
+    @staticmethod
+    def backward(ctx, grad_output, previous_event=None):
+        """Backward pass of fused combine."""
+        buffer = get_buffer(ctx.group, grad_output.shape[1])
+        grad_x, _, _, _, _, after_event = buffer.dispatch(
+            grad_output.contiguous(),
+            handle=ctx.handle,
+            allocate_on_comm_stream=ctx.allocate_on_comm_stream,
+        )
+        # Make sure current stream is synchronized
+        return grad_x, None, None, None, None
+
+
 class FusedCombine(torch.autograd.Function):
     """Fused combine operation for MoE output combining computation and communication."""
 
@@ -260,7 +389,7 @@ class FusedCombine(torch.autograd.Function):
         return grad_x, None, None, None, None
 
 
-if HAVE_DEEP_EP:
+if HAVE_DEEP_EP or HAVE_DEEP_EP_V2:
 
     def fused_dispatch(
         x,
@@ -284,7 +413,11 @@ if HAVE_DEEP_EP:
         Returns:
             Result of FusedDispatch
         """
-        return FusedDispatch.apply(
+        if HAVE_DEEP_EP_V2:
+            func_cls = FusedDispatchV2
+        else:
+            func_cls = FusedDispatch
+        return func_cls.apply(
             x.contiguous(),
             token_indices,
             token_probs,
@@ -294,7 +427,9 @@ if HAVE_DEEP_EP:
             allocate_on_comm_stream,
         )
 
-    def fused_combine(x, group, handle, async_finish=False, allocate_on_comm_stream=False):
+    def fused_combine(
+        x, group, handle, async_finish=False, allocate_on_comm_stream=False
+    ):
         """Perform fused combine operation if deep_ep is available.
 
         Args:
@@ -306,11 +441,20 @@ if HAVE_DEEP_EP:
         Returns:
             Result of FusedCombine
         """
-        return FusedCombine.apply(x, group, handle, async_finish, allocate_on_comm_stream)
+        if HAVE_DEEP_EP_V2:
+            func_cls = FusedCombineV2
+        else:
+            func_cls = FusedCombine
+        return func_cls.apply(
+            x, group, handle, async_finish, allocate_on_comm_stream
+        )
 
     def set_deepep_num_sms(num_sms):
         """Sets the number of SMs to use for DeepEP."""
-        Buffer.set_num_sms(num_sms)
+        if HAVE_DEEP_EP_V2:
+            ElasticBuffer.set_num_sms(num_sms)
+        else:
+            Buffer.set_num_sms(num_sms)
 
 else:
     fused_dispatch = None
