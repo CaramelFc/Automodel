@@ -283,7 +283,7 @@ class FusedDispatchV2(torch.autograd.Function):
         ctx.group = group
         ctx.handle = handle
         ctx.allocate_on_comm_stream = allocate_on_comm_stream
-        tokens_per_expert = torch.tensor(handle.num_recv_tokens_per_expert_list)
+        tokens_per_expert = torch.tensor(handle.num_recv_tokens_per_expert_list, dtype = torch.long)
 
         return (recv_x, recv_token_indices, recv_token_probs, tokens_per_expert, handle)
 
@@ -452,7 +452,7 @@ if HAVE_DEEP_EP or HAVE_DEEP_EP_V2:
     def set_deepep_num_sms(num_sms):
         """Sets the number of SMs to use for DeepEP."""
         if HAVE_DEEP_EP_V2:
-            ElasticBuffer.set_num_sms(num_sms)
+            pass
         else:
             Buffer.set_num_sms(num_sms)
 

@@ -62,16 +62,17 @@ def permute(
         permuted_probs (torch.Tensor, optional): The permuted probs tensor.
         sorted_indices (torch.Tensor): The tensor of a mapping table for sorted indices used to unpermute the tokens.
     """
-    if fused and probs is None:
-        if not HAS_TE or moe_permute is None:
-            raise ValueError("moe_permute is not available. Please install TE >= 2.1.0.")
-        permuted_input, sorted_indices = moe_permute(tokens, routing_map, num_out_tokens=num_out_tokens)
-        return permuted_input, None, sorted_indices
+    if num_out_tokens is None or num_out_tokens > 0:
+        if fused and probs is None:
+            if not HAS_TE or moe_permute is None:
+                raise ValueError("moe_permute is not available. Please install TE >= 2.1.0.")
+            permuted_input, sorted_indices = moe_permute(tokens, routing_map, num_out_tokens=num_out_tokens)
+            return permuted_input, None, sorted_indices
 
-    if fused and probs is not None:
-        if not HAS_TE or moe_permute_with_probs is None:
-            raise ValueError("moe_permute_with_probs is not available. Please install TE >= 2.1.0.")
-        return moe_permute_with_probs(tokens, probs, routing_map, num_out_tokens=num_out_tokens)
+        if fused and probs is not None:
+            if not HAS_TE or moe_permute_with_probs is None:
+                raise ValueError("moe_permute_with_probs is not available. Please install TE >= 2.1.0.")
+            return moe_permute_with_probs(tokens, probs, routing_map, num_out_tokens=num_out_tokens)
 
     num_tokens, hidden = tokens.shape
     num_experts = routing_map.shape[1]
